@@ -1,0 +1,8 @@
+{
+  "name": "ChromaSpec",
+  "description": "Interactive production color palette, typography scale, and WCAG contrast studio with AI design system architect and Tailwind export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
