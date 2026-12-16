@@ -4,18 +4,37 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI } from '@google/genai';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { createChromaSpecMcpServer, MCP_TOOL_CATALOG } from './src/mcp/serverFactory.ts';
+import {
+  ALL_SEMANTIC_TOKEN_KEYS,
+  createChromaSpecMcpServer,
+  MCP_TOOL_CATALOG,
+} from './src/mcp/serverFactory.ts';
 import { sharedDesignSystemStore } from './src/mcp/systemStore.ts';
 import {
   generateStandaloneHtmlPreview,
   slugifyFilename,
 } from './src/utils/htmlPreviewGenerator.ts';
 import { DESIGN_SYSTEM_ARCHITECT_BRAIN } from './src/utils/architectBrain.ts';
-import { isValidHex, normalizeHex } from './src/utils/colorEngine.ts';
+import {
+  applySelectedGradientPreset,
+  buildDesignSystemFromSeeds,
+  isValidHex,
+  normalizeHex,
+  synthesizeDynamicSeedsFromBrief,
+} from './src/utils/colorEngine.ts';
+import { polishSystemWithQaEngine } from './src/utils/colorQaEngine.ts';
 import { sanitizeFontFamilyName } from './src/utils/fontLoader.ts';
 import { parseChromaSpecLockfile } from './src/utils/tokenWorkflow.ts';
+import type {
+  BrandMood,
+  ColorHarmonyMode,
+  ColorReasoningItem,
+  NeutralTemperature,
+  PlatformTarget,
+  SemanticTokenKey,
+} from './src/types/designSystem.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -59,147 +78,59 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
-const DESIGN_SYSTEM_INSTRUCTION = DESIGN_SYSTEM_ARCHITECT_BRAIN;
+const COMPACT_ARCHITECT_INSTRUCTION = `${DESIGN_SYSTEM_ARCHITECT_BRAIN}
 
-const modePaletteSchema = {
-  type: Type.OBJECT,
-  properties: {
-    primary: { type: Type.STRING },
-    primaryHover: { type: Type.STRING },
-    primaryActive: { type: Type.STRING },
-    onPrimary: { type: Type.STRING },
-    primaryText: { type: Type.STRING },
-    primarySubtle: { type: Type.STRING },
-    primaryBorder: { type: Type.STRING },
-    secondary: { type: Type.STRING },
-    secondaryHover: { type: Type.STRING },
-    secondaryActive: { type: Type.STRING },
-    onSecondary: { type: Type.STRING },
-    secondaryText: { type: Type.STRING },
-    secondarySubtle: { type: Type.STRING },
-    secondaryBorder: { type: Type.STRING },
-    accent: { type: Type.STRING },
-    accentHover: { type: Type.STRING },
-    accentActive: { type: Type.STRING },
-    onAccent: { type: Type.STRING },
-    accentText: { type: Type.STRING },
-    accentSubtle: { type: Type.STRING },
-    accentBorder: { type: Type.STRING },
-    bgCanvas: { type: Type.STRING },
-    bgSubtle: { type: Type.STRING },
-    bgSurface: { type: Type.STRING },
-    bgElevated: { type: Type.STRING },
-    bgMuted: { type: Type.STRING },
-    textPrimary: { type: Type.STRING },
-    textSecondary: { type: Type.STRING },
-    textMuted: { type: Type.STRING },
-    textDisabled: { type: Type.STRING },
-    textInverse: { type: Type.STRING },
-    borderSubtle: { type: Type.STRING },
-    borderDefault: { type: Type.STRING },
-    borderStrong: { type: Type.STRING },
-    focusRing: { type: Type.STRING },
-    success: { type: Type.STRING },
-    successSubtle: { type: Type.STRING },
-    successBorder: { type: Type.STRING },
-    successText: { type: Type.STRING },
-    onSuccess: { type: Type.STRING },
-    warning: { type: Type.STRING },
-    warningSubtle: { type: Type.STRING },
-    warningBorder: { type: Type.STRING },
-    warningText: { type: Type.STRING },
-    onWarning: { type: Type.STRING },
-    error: { type: Type.STRING },
-    errorSubtle: { type: Type.STRING },
-    errorBorder: { type: Type.STRING },
-    errorText: { type: Type.STRING },
-    onError: { type: Type.STRING },
-    info: { type: Type.STRING },
-    infoSubtle: { type: Type.STRING },
-    infoBorder: { type: Type.STRING },
-    infoText: { type: Type.STRING },
-    onInfo: { type: Type.STRING },
-  },
-  required: [
-    'primary',
-    'primaryHover',
-    'primaryActive',
-    'onPrimary',
-    'primaryText',
-    'primarySubtle',
-    'primaryBorder',
-    'secondary',
-    'secondaryHover',
-    'secondaryActive',
-    'onSecondary',
-    'secondaryText',
-    'secondarySubtle',
-    'secondaryBorder',
-    'accent',
-    'accentHover',
-    'accentActive',
-    'onAccent',
-    'accentText',
-    'accentSubtle',
-    'accentBorder',
-    'bgCanvas',
-    'bgSubtle',
-    'bgSurface',
-    'bgElevated',
-    'bgMuted',
-    'textPrimary',
-    'textSecondary',
-    'textMuted',
-    'textDisabled',
-    'textInverse',
-    'borderSubtle',
-    'borderDefault',
-    'borderStrong',
-    'focusRing',
-    'success',
-    'successSubtle',
-    'successBorder',
-    'successText',
-    'onSuccess',
-    'warning',
-    'warningSubtle',
-    'warningBorder',
-    'warningText',
-    'onWarning',
-    'error',
-    'errorSubtle',
-    'errorBorder',
-    'errorText',
-    'onError',
-    'info',
-    'infoSubtle',
-    'infoBorder',
-    'infoText',
-    'onInfo',
-  ],
-};
+Execution Efficiency Rules:
+- Return ONLY compact creative architecture JSON: 3 brand hex seeds, neutralTemperature, gradient preset IDs, typography pairing + scale, and 1 crisp sentence per role in reasoning. ChromaSpec's OKLCH engine computes all 110 Light/Dark tokens deterministically in <5ms.`;
 
-const responseSchema = {
-  type: Type.OBJECT,
+const creativeDirectionSchema = {
+  type: 'object',
   properties: {
-    name: { type: Type.STRING, description: 'Concise, memorable design system title (2-3 words).' },
-    strategySummary: {
-      type: Type.STRING,
-      description: '2-3 sentence executive summary explaining the palette mood, OKLCH neutral temperature, dark-mode philosophy, and UX direction for this product.',
+    name: {
+      type: 'string',
+      description: 'Concise, memorable design system title (2-3 words).',
     },
-    light: modePaletteSchema,
-    dark: modePaletteSchema,
+    strategySummary: {
+      type: 'string',
+      description:
+        '2 crisp sentences explaining the palette mood, OKLCH neutral temperature, dark-mode direction, and typography voice.',
+    },
+    neutralTemperature: {
+      type: 'string',
+      enum: ['auto', 'warm', 'cool', 'neutral'],
+      description: 'Neutral tint family preference (warm ivory/stone, cool slate, graphite, or auto from primary).',
+    },
+    primaryHex: {
+      type: 'string',
+      description: 'Primary brand seed in strict 6-digit hex (e.g. #0F4C5C).',
+    },
+    secondaryHex: {
+      type: 'string',
+      description: 'Harmonious secondary seed in strict 6-digit hex.',
+    },
+    accentHex: {
+      type: 'string',
+      description: 'Distinct 10% accent seed in strict 6-digit hex (>=42 deg away from primary and secondary).',
+    },
+    brandGradientPresetId: {
+      type: 'string',
+      enum: ['silk-brand', 'velvet-depth', 'harmonic-horizon', 'prism-edge'],
+    },
+    heroGradientPresetId: {
+      type: 'string',
+      enum: ['aurora-mesh', 'spotlight-hero', 'glass-surface', 'executive-canvas'],
+    },
     typography: {
-      type: Type.OBJECT,
+      type: 'object',
       properties: {
-        displayFont: { type: Type.STRING },
-        bodyFont: { type: Type.STRING },
-        monoFont: { type: Type.STRING },
-        baseSizePx: { type: Type.INTEGER },
-        scaleRatio: { type: Type.NUMBER },
-        scaleName: { type: Type.STRING },
-        pairingReasoning: { type: Type.STRING },
-        mobileGuidance: { type: Type.STRING },
+        displayFont: { type: 'string' },
+        bodyFont: { type: 'string' },
+        monoFont: { type: 'string' },
+        baseSizePx: { type: 'integer' },
+        scaleRatio: { type: 'number' },
+        scaleName: { type: 'string' },
+        pairingReasoning: { type: 'string' },
+        mobileGuidance: { type: 'string' },
       },
       required: [
         'displayFont',
@@ -213,31 +144,31 @@ const responseSchema = {
       ],
     },
     reasoning: {
-      type: Type.ARRAY,
+      type: 'array',
+      description: 'Concise 1-sentence summaries for key roles: primary, secondary, accent, bgCanvas, textPrimary, error.',
       items: {
-        type: Type.OBJECT,
+        type: 'object',
         properties: {
-          role: { type: Type.STRING },
-          category: { type: Type.STRING },
-          tokenKey: { type: Type.STRING },
-          summary: { type: Type.STRING },
-          lightModeLogic: { type: Type.STRING },
-          darkModeLogic: { type: Type.STRING },
-          uxGuidance: { type: Type.STRING },
+          tokenKey: { type: 'string' },
+          summary: { type: 'string' },
+          uxGuidance: { type: 'string' },
         },
-        required: [
-          'role',
-          'category',
-          'tokenKey',
-          'summary',
-          'lightModeLogic',
-          'darkModeLogic',
-          'uxGuidance',
-        ],
+        required: ['tokenKey', 'summary', 'uxGuidance'],
       },
     },
   },
-  required: ['name', 'strategySummary', 'light', 'dark', 'typography', 'reasoning'],
+  required: [
+    'name',
+    'strategySummary',
+    'neutralTemperature',
+    'primaryHex',
+    'secondaryHex',
+    'accentHex',
+    'brandGradientPresetId',
+    'heroGradientPresetId',
+    'typography',
+    'reasoning',
+  ],
 };
 
 async function startServer() {
@@ -542,23 +473,42 @@ ${seedPrompt}
 
 ${typoPrompt}
 
-Generate the complete Light & Dark production semantic token system (including decoupled primary/primaryText, secondary/secondaryText, accent/accentText), typography specification, and deep, product-specific reasoning for all 11 core color roles (primary, primaryText, secondary, accent, bgCanvas, textPrimary, borderDefault, error, warning, success, info). Use exact tokenKey values from that list and category values strictly from: "Brand", "Neutral Surface", "Typography", "Borders & Focus", "Semantic Feedback".`;
+Select the optimal primaryHex, secondaryHex, accentHex, neutralTemperature, gradient preset IDs, Google Fonts pairing, and 5 concise role summaries (primary, secondary, accent, bgCanvas, textPrimary) in reasoning.`;
 
       const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+      const withTimeout = async <T,>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          return await Promise.race([
+            promise,
+            new Promise<T>((_resolve, reject) => {
+              timer = setTimeout(() => reject(new Error(`TIMEOUT: ${label} exceeded ${timeoutMs}ms`)), timeoutMs);
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      };
+
       const isTransientError = (msg: string) =>
         msg.includes('503') ||
+        msg.includes('504') ||
+        msg.includes('TIMEOUT:') ||
         msg.includes('UNAVAILABLE') ||
         msg.includes('high demand') ||
         msg.includes('overloaded') ||
         msg.includes('500') ||
         msg.includes('INTERNAL');
 
-      const modelPlan: Array<{ model: string; retryDelayMs: number }> = [
-        { model: 'gemini-4-hydrogen', retryDelayMs: 1200 },
-        { model: 'gemini-4-hydrogen', retryDelayMs: 1800 },
-        { model: 'gemini-3.5-flash-lite', retryDelayMs: 1200 },
-        { model: 'gemini-3.5-flash-lite', retryDelayMs: 0 },
+      const modelPlan: Array<{
+        model: string;
+        thinkingLevel: 'low' | 'minimal';
+        timeoutMs: number;
+        retryDelayMs: number;
+      }> = [
+        { model: 'gemini-3.5-flash-lite', thinkingLevel: 'minimal', timeoutMs: 20_000, retryDelayMs: 500 },
+        { model: 'gemini-3.5-flash-lite', thinkingLevel: 'low', timeoutMs: 20_000, retryDelayMs: 0 },
       ];
 
       let rawText = '';
@@ -567,17 +517,26 @@ Generate the complete Light & Dark production semantic token system (including d
       for (let i = 0; i < modelPlan.length; i++) {
         const step = modelPlan[i];
         try {
-          const response = await ai.models.generateContent({
-            model: step.model,
-            contents: userPrompt,
-            config: {
-              systemInstruction: DESIGN_SYSTEM_INSTRUCTION,
-              responseMimeType: 'application/json',
-              responseSchema,
-            },
-          });
+          const interaction = await withTimeout(
+            ai.interactions.create({
+              model: step.model,
+              input: userPrompt,
+              system_instruction: COMPACT_ARCHITECT_INSTRUCTION,
+              store: false,
+              generation_config: {
+                thinking_level: step.thinkingLevel,
+              },
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: creativeDirectionSchema,
+              },
+            }),
+            step.timeoutMs,
+            step.model,
+          );
 
-          const text = (response.text ?? '').trim();
+          const text = (interaction.output_text ?? '').trim();
           if (text) {
             rawText = text;
             break;
@@ -603,25 +562,175 @@ Generate the complete Light & Dark production semantic token system (including d
         return;
       }
 
-      const parsed = JSON.parse(rawText);
-      res.json({ system: parsed });
+      const aiChoice = JSON.parse(rawText) as Record<string, unknown>;
+      const fallbackSeeds = synthesizeDynamicSeedsFromBrief(safeBrief, safeMood as BrandMood, safeHarmony as ColorHarmonyMode, 0);
+
+      const useLockedPrimary = Boolean(seeds?.usePrimary && typeof seeds.primary === 'string' && isValidHex(seeds.primary));
+      const useLockedSecondary = Boolean(seeds?.useSecondary && typeof seeds.secondary === 'string' && isValidHex(seeds.secondary));
+      const useLockedAccent = Boolean(seeds?.useAccent && typeof seeds.accent === 'string' && isValidHex(seeds.accent));
+
+      const chosenPrimary = useLockedPrimary
+        ? normalizeHex(seeds.primary)
+        : typeof aiChoice.primaryHex === 'string' && isValidHex(aiChoice.primaryHex)
+          ? normalizeHex(aiChoice.primaryHex)
+          : fallbackSeeds.primary;
+      const chosenSecondary = useLockedSecondary
+        ? normalizeHex(seeds.secondary)
+        : typeof aiChoice.secondaryHex === 'string' && isValidHex(aiChoice.secondaryHex)
+          ? normalizeHex(aiChoice.secondaryHex)
+          : fallbackSeeds.secondary;
+      const chosenAccent = useLockedAccent
+        ? normalizeHex(seeds.accent)
+        : typeof aiChoice.accentHex === 'string' && isValidHex(aiChoice.accentHex)
+          ? normalizeHex(aiChoice.accentHex)
+          : fallbackSeeds.accent;
+
+      const aiNeutralTemp: NeutralTemperature =
+        aiChoice.neutralTemperature === 'warm' ||
+        aiChoice.neutralTemperature === 'cool' ||
+        aiChoice.neutralTemperature === 'neutral' ||
+        aiChoice.neutralTemperature === 'auto'
+          ? aiChoice.neutralTemperature
+          : 'auto';
+
+      const aiTypo = (aiChoice.typography ?? {}) as Record<string, unknown>;
+      const aiDisplayFont = sanitizeFontFamilyName(String(aiTypo.displayFont || ''));
+      const aiBodyFont = sanitizeFontFamilyName(String(aiTypo.bodyFont || ''));
+      const aiMonoFont = sanitizeFontFamilyName(String(aiTypo.monoFont || ''));
+
+      const aiBaseSizePx =
+        typeof aiTypo.baseSizePx === 'number' && Number.isFinite(aiTypo.baseSizePx)
+          ? Math.max(14, Math.min(18, Math.round(aiTypo.baseSizePx)))
+          : 16;
+      const aiScaleRatio =
+        typeof aiTypo.scaleRatio === 'number' && Number.isFinite(aiTypo.scaleRatio)
+          ? Math.max(1.1, Math.min(1.414, Number(aiTypo.scaleRatio.toFixed(3))))
+          : 1.25;
+
+      const builtSystem = buildDesignSystemFromSeeds({
+        id: `ai-${Date.now()}`,
+        name:
+          typeof aiChoice.name === 'string' && aiChoice.name.trim()
+            ? aiChoice.name.trim().slice(0, 60)
+            : 'Studio Palette',
+        projectBrief: safeBrief,
+        platform: safePlatform as PlatformTarget,
+        mood: safeMood as BrandMood,
+        neutralTemperature: aiNeutralTemp,
+        strategySummary:
+          typeof aiChoice.strategySummary === 'string' && aiChoice.strategySummary.trim()
+            ? aiChoice.strategySummary.trim().slice(0, 600)
+            : undefined,
+        seeds: {
+          primary: chosenPrimary,
+          usePrimary: true,
+          secondary: chosenSecondary,
+          useSecondary: true,
+          accent: chosenAccent,
+          useAccent: true,
+          harmony: safeHarmony as ColorHarmonyMode,
+        },
+        typography: lockedTypography?.lockFonts
+          ? {
+              displayFont: safeDisplayFont,
+              bodyFont: safeBodyFont,
+              monoFont: safeMonoFont,
+              baseSizePx: safeBaseSizePx,
+              scaleRatio: safeScaleRatio,
+              scaleName:
+                typeof lockedTypography?.scaleName === 'string' && lockedTypography.scaleName.trim()
+                  ? lockedTypography.scaleName.trim().slice(0, 50)
+                  : undefined,
+              pairingReasoning:
+                typeof aiTypo.pairingReasoning === 'string' && aiTypo.pairingReasoning.trim()
+                  ? aiTypo.pairingReasoning.trim().slice(0, 400)
+                  : undefined,
+              mobileGuidance:
+                typeof aiTypo.mobileGuidance === 'string' && aiTypo.mobileGuidance.trim()
+                  ? aiTypo.mobileGuidance.trim().slice(0, 400)
+                  : undefined,
+            }
+          : {
+              displayFont: aiDisplayFont || 'Plus Jakarta Sans',
+              bodyFont: aiBodyFont || 'DM Sans',
+              monoFont: aiMonoFont || 'JetBrains Mono',
+              baseSizePx: aiBaseSizePx,
+              scaleRatio: aiScaleRatio,
+              scaleName:
+                typeof aiTypo.scaleName === 'string' && aiTypo.scaleName.trim()
+                  ? aiTypo.scaleName.trim().slice(0, 50)
+                  : undefined,
+              pairingReasoning:
+                typeof aiTypo.pairingReasoning === 'string' && aiTypo.pairingReasoning.trim()
+                  ? aiTypo.pairingReasoning.trim().slice(0, 400)
+                  : undefined,
+              mobileGuidance:
+                typeof aiTypo.mobileGuidance === 'string' && aiTypo.mobileGuidance.trim()
+                  ? aiTypo.mobileGuidance.trim().slice(0, 400)
+                  : undefined,
+            },
+        source: 'ai',
+      });
+
+      const validTokenKeys = new Set<string>(ALL_SEMANTIC_TOKEN_KEYS);
+      const aiReasoningMap = new Map<SemanticTokenKey, { summary: string; uxGuidance: string }>();
+
+      if (Array.isArray(aiChoice.reasoning)) {
+        for (const r of aiChoice.reasoning) {
+          if (
+            typeof r === 'object' &&
+            r !== null &&
+            validTokenKeys.has(String((r as Record<string, unknown>).tokenKey)) &&
+            typeof (r as Record<string, unknown>).summary === 'string'
+          ) {
+            const rec = r as Record<string, unknown>;
+            const tk = String(rec.tokenKey) as SemanticTokenKey;
+            aiReasoningMap.set(tk, {
+              summary: String(rec.summary).trim().slice(0, 400),
+              uxGuidance:
+                typeof rec.uxGuidance === 'string' && rec.uxGuidance.trim()
+                  ? rec.uxGuidance.trim().slice(0, 400)
+                  : '',
+            });
+          }
+        }
+      }
+
+      const mergedReasoning: ColorReasoningItem[] = builtSystem.reasoning.map((item) => {
+        const override = aiReasoningMap.get(item.tokenKey);
+        if (!override || !override.summary) return item;
+        return {
+          ...item,
+          summary: override.summary,
+          uxGuidance: override.uxGuidance || item.uxGuidance,
+        };
+      });
+
+      let hydrated = {
+        ...builtSystem,
+        reasoning: mergedReasoning,
+      };
+      if (typeof aiChoice.brandGradientPresetId === 'string') {
+        hydrated = applySelectedGradientPreset(hydrated, aiChoice.brandGradientPresetId);
+      }
+      if (typeof aiChoice.heroGradientPresetId === 'string') {
+        hydrated = applySelectedGradientPreset(hydrated, aiChoice.heroGradientPresetId);
+      }
+
+      const { system: verifiedSystem } = polishSystemWithQaEngine(hydrated);
+      verifiedSystem.seeds = {
+        ...verifiedSystem.seeds,
+        usePrimary: useLockedPrimary,
+        useSecondary: useLockedSecondary,
+        useAccent: useLockedAccent,
+      };
+
+      res.json({ system: verifiedSystem });
     } catch (err: unknown) {
       const rawMessage =
         err instanceof Error ? err.message : 'Unexpected server error while generating design system.';
 
-      let extracted = rawMessage;
-      try {
-        const jsonStart = rawMessage.indexOf('{');
-        if (jsonStart !== -1) {
-          const parsedErr = JSON.parse(rawMessage.slice(jsonStart));
-          if (typeof parsedErr?.error?.message === 'string') {
-            extracted = parsedErr.error.message;
-          }
-        }
-      } catch {
-        // Keep rawMessage
-      }
-
+      const isTimeout = rawMessage.includes('TIMEOUT:');
       const isUnavailable =
         rawMessage.includes('503') ||
         rawMessage.includes('UNAVAILABLE') ||
@@ -629,14 +738,16 @@ Generate the complete Light & Dark production semantic token system (including d
       const isRateLimited = rawMessage.includes('429') || rawMessage.includes('RESOURCE_EXHAUSTED');
       const isAuthError = rawMessage.includes('403') || rawMessage.includes('API_KEY');
 
-      const status = isUnavailable ? 503 : isRateLimited ? 429 : isAuthError ? 403 : 500;
-      const friendlyMessage = isUnavailable
-        ? 'The AI service is temporarily experiencing high demand even after automatic retries. Wait a few seconds and retry, or generate immediately with the Instant OKLCH Engine.'
-        : isRateLimited
-          ? 'API rate limit reached. Wait a moment and retry, or check your quota in Settings > Secrets.'
-          : isAuthError
-            ? 'Gemini API key was rejected. Check your API key in Settings > Secrets.'
-            : 'Unable to generate the design system right now. Please try again or use the Instant OKLCH Engine.';
+      const status = isTimeout ? 504 : isUnavailable ? 503 : isRateLimited ? 429 : isAuthError ? 403 : 500;
+      const friendlyMessage = isTimeout
+        ? 'AI design generation took longer than expected. Click Retry AI or use Instant OKLCH for immediate generation.'
+        : isUnavailable
+          ? 'The AI service is temporarily experiencing high demand even after automatic retries. Wait a few seconds and retry, or generate immediately with the Instant OKLCH Engine.'
+          : isRateLimited
+            ? 'API rate limit reached. Wait a moment and retry, or check your quota in Settings > Secrets.'
+            : isAuthError
+              ? 'Gemini API key was rejected. Check your API key in Settings > Secrets.'
+              : 'Unable to generate the design system right now. Please try again or use the Instant OKLCH Engine.';
 
       console.error('[api/generate-system] error:', rawMessage);
       res.status(status).json({ error: friendlyMessage });

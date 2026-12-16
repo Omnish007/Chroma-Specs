@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowLeft, Bookmark, Check, Copy, Moon, RefreshCw, ShieldCheck, Sun } from 'lucide-react';
 import type {
-  ColorReasoningItem,
   ContrastAuditItem,
   ContrastOptimizationReport,
   DesignSystemSpec,
@@ -20,9 +19,7 @@ import {
   buildAlphaScales,
   buildDataVizPalette,
   buildDesignSystemFromSeeds,
-  buildFoundationTokens,
   buildGradientsAndShadows,
-  calibrateDarkBackgroundLadder,
   fixSingleAuditPair,
   generateTonalScale,
   normalizeHex,
@@ -93,26 +90,6 @@ function createInitialDraft(initialSystem: DesignSystemSpec): WizardDraftState {
     typography: { ...initialSystem.typography },
   };
 }
-
-function sanitizePalette(raw: Partial<ModePalette> | undefined, fallback: ModePalette): ModePalette {
-  const result = { ...fallback };
-  if (!raw) return result;
-  for (const key of Object.keys(fallback) as SemanticTokenKey[]) {
-    const val = raw[key];
-    if (typeof val === 'string' && val.trim().length > 0) {
-      result[key] = normalizeHex(val, fallback[key]);
-    }
-  }
-  return result;
-}
-
-const VALID_CATEGORIES = new Set<ColorReasoningItem['category']>([
-  'Brand',
-  'Neutral Surface',
-  'Typography',
-  'Borders & Focus',
-  'Semantic Feedback',
-]);
 
 function inferNameFromBrief(brief: string): string {
   const clean = brief.trim();
@@ -326,10 +303,14 @@ export default function App() {
     setLastQaPolishReport(null);
     setPreviousSystemBeforeFix(null);
 
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 45_000);
+
     try {
       const response = await fetch('/api/generate-system', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           projectBrief: draft.projectBrief,
           platform: draft.platform,
@@ -356,132 +337,37 @@ export default function App() {
       }
 
       const aiData = payload.system;
+      const { system: parsedSystem } = parseChromaSpecLockfile({ system: aiData });
 
-      const baseline = buildDesignSystemFromSeeds({
-        name:
-          typeof aiData.name === 'string' && aiData.name.trim()
-            ? aiData.name.trim()
-            : inferNameFromBrief(draft.projectBrief),
-        projectBrief: draft.projectBrief,
-        platform: draft.platform,
-        mood: draft.mood,
-        seeds: draft.seeds,
-        typography: draft.autoTypography ? undefined : draft.typography,
-        source: 'ai',
-      });
-
-      const light = sanitizePalette(aiData.light, baseline.light);
-      const rawDark = sanitizePalette(aiData.dark, baseline.dark);
-      const dark = calibrateDarkBackgroundLadder(rawDark, light.primary);
-      const {
-        gradients,
-        gradientPresets,
-        selectedGradientId,
-        selectedBrandGradientId,
-        selectedHeroGradientId,
-        shadows,
-      } = buildGradientsAndShadows(light, dark);
-
-      const validTokenKeys = new Set<string>(Object.keys(baseline.light));
-      const reasoning: ColorReasoningItem[] =
-        Array.isArray(aiData.reasoning) && aiData.reasoning.length >= 4
-          ? aiData.reasoning
-              .filter(
-                (r: unknown): r is ColorReasoningItem =>
-                  typeof r === 'object' &&
-                  r !== null &&
-                  typeof (r as ColorReasoningItem).role === 'string' &&
-                  typeof (r as ColorReasoningItem).summary === 'string',
-              )
-              .map((r: ColorReasoningItem) => ({
-                role: r.role,
-                category: VALID_CATEGORIES.has(r.category) ? r.category : 'Brand',
-                tokenKey: validTokenKeys.has(r.tokenKey)
-                  ? (r.tokenKey as SemanticTokenKey)
-                  : 'primary',
-                summary: r.summary,
-                lightModeLogic: r.lightModeLogic || 'Calibrated in OKLCH for crisp light-mode legibility.',
-                darkModeLogic: r.darkModeLogic || 'Tuned for elevated dark-surface clarity without glare.',
-                uxGuidance: r.uxGuidance || 'Apply consistently across interactive and structural states.',
-              }))
-          : baseline.reasoning;
-
-      const typography: TypographySystem = draft.autoTypography
-        ? {
-            displayFont: aiData.typography?.displayFont || baseline.typography.displayFont,
-            bodyFont: aiData.typography?.bodyFont || baseline.typography.bodyFont,
-            monoFont: aiData.typography?.monoFont || baseline.typography.monoFont,
-            baseSizePx:
-              typeof aiData.typography?.baseSizePx === 'number' &&
-              aiData.typography.baseSizePx >= 14 &&
-              aiData.typography.baseSizePx <= 18
-                ? aiData.typography.baseSizePx
-                : 16,
-            scaleRatio:
-              typeof aiData.typography?.scaleRatio === 'number' &&
-              aiData.typography.scaleRatio >= 1.1 &&
-              aiData.typography.scaleRatio <= 1.414
-                ? aiData.typography.scaleRatio
-                : 1.25,
-            scaleName: aiData.typography?.scaleName || 'Major Third (1.250)',
-            pairingReasoning:
-              aiData.typography?.pairingReasoning || baseline.typography.pairingReasoning,
-            mobileGuidance: aiData.typography?.mobileGuidance || baseline.typography.mobileGuidance,
-          }
-        : { ...draft.typography };
-
-      const nextSystem: DesignSystemSpec = {
+      const mergedSystem: DesignSystemSpec = {
+        ...parsedSystem,
         id: `ai-${Date.now()}`,
-        name: baseline.name,
-        projectBrief: draft.projectBrief,
-        platform: draft.platform,
-        mood: draft.mood,
-        neutralTemperature: 'auto',
-        strategySummary:
-          typeof aiData.strategySummary === 'string' && aiData.strategySummary.trim()
-            ? aiData.strategySummary.trim()
-            : baseline.strategySummary,
         source: 'ai',
-        seeds: {
-          primary: !draft.autoColors && draft.seeds.usePrimary ? draft.seeds.primary : light.primary,
-          usePrimary: !draft.autoColors && draft.seeds.usePrimary,
-          secondary:
-            !draft.autoColors && draft.seeds.useSecondary ? draft.seeds.secondary : light.secondary,
-          useSecondary: !draft.autoColors && draft.seeds.useSecondary,
-          accent: !draft.autoColors && draft.seeds.useAccent ? draft.seeds.accent : light.accent,
-          useAccent: !draft.autoColors && draft.seeds.useAccent,
-          harmony: draft.seeds.harmony,
-        },
-        light,
-        dark,
-        scales: {
-          primary: generateTonalScale(light.primary, false),
-          secondary: generateTonalScale(light.secondary, false),
-          accent: generateTonalScale(light.accent, false),
-          neutral: generateTonalScale(light.textMuted, true),
-        },
-        gradients,
-        gradientPresets,
-        selectedGradientId,
-        selectedBrandGradientId,
-        selectedHeroGradientId,
-        shadows,
-        foundation: buildFoundationTokens(draft.mood),
-        dataViz: buildDataVizPalette(light, dark),
-        alphaScales: buildAlphaScales(light, dark),
-        reasoning,
-        typography,
-        createdAt: new Date().toISOString(),
+        typography: draft.autoTypography
+          ? parsedSystem.typography
+          : {
+              ...draft.typography,
+              pairingReasoning:
+                parsedSystem.typography.pairingReasoning || draft.typography.pairingReasoning,
+              mobileGuidance:
+                parsedSystem.typography.mobileGuidance || draft.typography.mobileGuidance,
+            },
       };
 
-      const { system: verifiedSystem } = polishSystemWithQaEngine(nextSystem);
+      const { system: verifiedSystem } = polishSystemWithQaEngine(mergedSystem);
       setSystem(verifiedSystem);
       setView('studio');
       setActiveTab('preview');
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Unable to reach AI design system service.';
+      const isAbort = err instanceof Error && err.name === 'AbortError';
+      const msg = isAbort
+        ? 'AI generation timed out waiting for the model. Retry AI or click Instant OKLCH for instant generation.'
+        : err instanceof Error
+          ? err.message
+          : 'Unable to reach AI design system service.';
       setGenerationError(msg);
     } finally {
+      window.clearTimeout(timeoutId);
       setIsGenerating(false);
     }
   };

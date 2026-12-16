@@ -698,7 +698,7 @@ export const DesignWizard: React.FC<DesignWizardProps> = ({
                           <div className="flex items-center justify-between gap-2">
                             <span
                               className="text-sm font-bold text-[#141413]"
-                              style={{ fontFamily: `'${pair.displayFont}', system-ui, sans-serif` }}
+                              style={{ fontFamily: buildFontStackCss(pair.displayFont, 'display') }}
                             >
                               {pair.label}
                             </span>
